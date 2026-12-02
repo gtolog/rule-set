@@ -22,9 +22,6 @@ HOST-SUFFIX,primeday.cn
 HOST-SUFFIX,primeday.com.cn
 HOST-SUFFIX,yamaxun.cn
 HOST-SUFFIX,z.cn
-HOST-SUFFIX,kindle.cn
-HOST-SUFFIX,kindleoasis.cn
-HOST-SUFFIX,kindleoasis.com.cn
 HOST-SUFFIX,amazonprimevideo.cn
 HOST-SUFFIX,amazonprimevideo.com.cn
 HOST-SUFFIX,a2z.org.cn
@@ -53,3 +50,6 @@ HOST-SUFFIX,amzndns-cn.biz
 HOST-SUFFIX,amzndns-cn.cn
 HOST-SUFFIX,amzndns-cn.com
 HOST-SUFFIX,amzndns-cn.net
+HOST-SUFFIX,kindle.cn
+HOST-SUFFIX,kindleoasis.cn
+HOST-SUFFIX,kindleoasis.com.cn
