@@ -843,7 +843,11 @@ full:2mdn.net
 full:admob-cn.com
 full:adservice.google.com
 full:ai.google.dev
+full:aicode.clients.google.com
+full:aicode.clients6.google.com
+full:alkalicore-pa.clients.google.com
 full:alkalicore-pa.clients6.google.com
+full:alkalimakersuite-pa.clients.google.com
 full:alkalimakersuite-pa.clients6.google.com
 full:alt1-mtalk.google.com
 full:alt2-mtalk.google.com
@@ -857,6 +861,7 @@ full:analytics.google.com
 full:android.googlesource.com
 full:antigravity-pa.googleapis.com
 full:antigravity.googleapis.com
+full:antigravity.static.usercontent.goog
 full:app-analytics-services.com
 full:app-measurement-cn.com
 full:app-measurement.com
@@ -1068,6 +1073,7 @@ full:tools.google.com
 full:update.crashlytics.com
 full:update.googleapis.com
 full:wear.googleapis.com
+full:webchannel-alkalimakersuite-pa.clients.google.com
 full:webchannel-alkalimakersuite-pa.clients6.google.com
 full:www-google-analytics.l.google.com
 full:www-googletagmanager.l.google.com
