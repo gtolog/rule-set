@@ -37,14 +37,14 @@ HOST-WILDCARD, *.127.in-addr.arpa
 HOST-WILDCARD, *.254.169.in-addr.arpa
 
 # RFC 4193（IPv6 唯一本地地址 ULA：fc00::/7）
-# HOST-WILDCARD, *.c.f.ip6.arpa
-# HOST-WILDCARD, *.d.f.ip6.arpa
+HOST-WILDCARD, *.c.f.ip6.arpa
+HOST-WILDCARD, *.d.f.ip6.arpa
 
 # RFC 4291 规定的 IPv6 链路本地地址
-# HOST-WILDCARD, *.8.e.f.ip6.arpa
-# HOST-WILDCARD, *.9.e.f.ip6.arpa
-# HOST-WILDCARD, *.a.e.f.ip6.arpa
-# HOST-WILDCARD, *.b.e.f.ip6.arpa
+HOST-WILDCARD, *.8.e.f.ip6.arpa
+HOST-WILDCARD, *.9.e.f.ip6.arpa
+HOST-WILDCARD, *.a.e.f.ip6.arpa
+HOST-WILDCARD, *.b.e.f.ip6.arpa
 
-# 为防止IPv6地址泄露，所有.ip6.arpa都统一划分到local，不仅是RFC 4193和RFC 4291
-HOST-WILDCARD, *.ip6.arpa
+# 为防止IPv6地址泄露，可以将所有.ip6.arpa都统一划分到local，不仅是RFC 4193和RFC 4291
+# HOST-WILDCARD, *.ip6.arpa
