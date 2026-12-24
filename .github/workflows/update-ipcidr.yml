@@ -182,6 +182,7 @@ jobs:
 
           python3 - <<'PY'
           import json
+          import socket
           import ipaddress
           from pathlib import Path
 
@@ -203,48 +204,95 @@ jobs:
 
               print(f"{filename}: {len(collapsed)} CIDRs")
 
+          def add_ip(address):
+              if not address or address == "none":
+                  return
+
+              try:
+                  net = ipaddress.ip_network(
+                      address, strict=False
+                  )
+
+                  if net.version == 4:
+                      v4.add(net)
+                  else:
+                      v6.add(net)
+
+              except ValueError:
+                  print(f"Invalid IP: {address}")
+
           with open("tailscale-derp.json") as f:
               data = json.load(f)
 
-          v4, v6 = [], []
+          v4, v6 = set(), set()
+          hostnames = set()
 
+          # Extract DERP node IPs and hostnames
           for region in data["Regions"].values():
               for node in region.get("Nodes", []):
-                  for key in ("IPv4", "IPv6"):
-                      address = node.get(key)
+                  add_ip(node.get("IPv4"))
+                  add_ip(node.get("IPv6"))
 
-                      if not address:
-                          continue
+                  hostname = node.get("HostName")
+                  if hostname:
+                      hostnames.add(hostname)
 
-                      try:
-                          net = ipaddress.ip_network(
-                              address, strict=False
-                          )
+          # Resolve DERP node hostnames
+          for hostname in sorted(hostnames):
+              try:
+                  results = socket.getaddrinfo(
+                      hostname,
+                      None,
+                      socket.AF_UNSPEC,
+                      socket.SOCK_STREAM
+                  )
 
-                          if net.version == 4:
-                              v4.append(net)
-                          else:
-                              v6.append(net)
+                  for result in results:
+                      add_ip(result[4][0])
 
-                      except ValueError:
-                          print(f"Invalid IP: {address}")
+              except socket.gaierror as e:
+                  print(f"DNS error: {hostname}: {e}")
 
-          write_cidr(v4, "tailscale-derp-ipv4.cidr")
-          write_cidr(v6, "tailscale-derp-ipv6.cidr")
-
-          # Official Tailscale control and log server ranges
+          # Official control plane ranges
           control_v4 = [
               ipaddress.ip_network("192.200.0.0/24"),
-              ipaddress.ip_network("199.165.136.0/24"),
           ]
 
           control_v6 = [
               ipaddress.ip_network("2606:b740:49::/48"),
+          ]
+
+          # Official log server ranges
+          log_v4 = [
+              ipaddress.ip_network("199.165.136.0/24"),
+          ]
+
+          log_v6 = [
               ipaddress.ip_network("2606:b740:1::/48"),
           ]
 
+          # DERP and STUN servers
+          write_cidr(v4, "tailscale-derp-ipv4.cidr")
+          write_cidr(v6, "tailscale-derp-ipv6.cidr")
+
+          # Control plane servers
           write_cidr(control_v4, "tailscale-control-ipv4.cidr")
           write_cidr(control_v6, "tailscale-control-ipv6.cidr")
+
+          # Log servers
+          write_cidr(log_v4, "tailscale-log-ipv4.cidr")
+          write_cidr(log_v6, "tailscale-log-ipv6.cidr")
+
+          # All Tailscale server IPs
+          write_cidr(
+              list(v4) + control_v4 + log_v4,
+              "tailscale-ipv4.cidr"
+          )
+
+          write_cidr(
+              list(v6) + control_v6 + log_v6,
+              "tailscale-ipv6.cidr"
+          )
 
           PY
 
