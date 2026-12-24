@@ -173,7 +173,83 @@ jobs:
               with open(f"ipcidr/{name}-ipv6.cidr", "w") as f:
                   f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v6_nets))) + "\n")
           '
+          
+      - name: Fetch and process Tailscale IP lists
+        run: |
+          curl -fsSL --retry 3 --connect-timeout 15 \
+            https://controlplane.tailscale.com/derpmap/default \
+            -o tailscale-derp.json
 
+          python3 - <<'PY'
+          import json
+          import ipaddress
+          from pathlib import Path
+
+          output = Path("ipcidr")
+          output.mkdir(exist_ok=True)
+
+          def write_cidr(nets, filename):
+              if not nets:
+                  raise RuntimeError(f"Empty IP list: {filename}")
+
+              collapsed = sorted(
+                  ipaddress.collapse_addresses(nets)
+              )
+
+              path = output / filename
+              path.write_text(
+                  "\n".join(map(str, collapsed)) + "\n"
+              )
+
+              print(f"{filename}: {len(collapsed)} CIDRs")
+
+          with open("tailscale-derp.json") as f:
+              data = json.load(f)
+
+          v4, v6 = [], []
+
+          for region in data["Regions"].values():
+              for node in region.get("Nodes", []):
+                  for key in ("IPv4", "IPv6"):
+                      address = node.get(key)
+
+                      if not address:
+                          continue
+
+                      try:
+                          net = ipaddress.ip_network(
+                              address, strict=False
+                          )
+
+                          if net.version == 4:
+                              v4.append(net)
+                          else:
+                              v6.append(net)
+
+                      except ValueError:
+                          print(f"Invalid IP: {address}")
+
+          write_cidr(v4, "tailscale-derp-ipv4.cidr")
+          write_cidr(v6, "tailscale-derp-ipv6.cidr")
+
+          # Official Tailscale control and log server ranges
+          control_v4 = [
+              ipaddress.ip_network("192.200.0.0/24"),
+              ipaddress.ip_network("199.165.136.0/24"),
+          ]
+
+          control_v6 = [
+              ipaddress.ip_network("2606:b740:49::/48"),
+              ipaddress.ip_network("2606:b740:1::/48"),
+          ]
+
+          write_cidr(control_v4, "tailscale-control-ipv4.cidr")
+          write_cidr(control_v6, "tailscale-control-ipv6.cidr")
+
+          PY
+
+          rm tailscale-derp.json
+          
       # 1. 先把现有的 release 分支克隆到 release_stage，防止清空 qx、sing-box、xray 等其他目录
       - name: Prepare release directory
         run: |
