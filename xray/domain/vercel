@@ -10,6 +10,7 @@ domain:turborepo.dev
 domain:turborepo.org
 domain:v0.app
 domain:v0.com
+domain:vercel-analytics.com
 domain:vercel-dns.com
 domain:vercel-insights.com
 domain:vercel-status.com
@@ -19,6 +20,7 @@ domain:vercel.blog
 domain:vercel.com
 domain:vercel.dev
 domain:vercel.events
+domain:vercel.link
 domain:vercel.live
 domain:vercel.pub
 domain:vercel.sh
