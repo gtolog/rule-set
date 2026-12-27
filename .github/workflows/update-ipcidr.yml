@@ -15,49 +15,121 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create target directory
-        run: mkdir -p ipcidr
+      - name: Prepare workspace and seed fallback CIDRs from release branch
+        run: |
+          mkdir -p ipcidr .state
+          rm -f .state/fetch_failed .state/failed_sources.log
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git clone --branch release --single-branch \
+               "https://x-access-token:${{ secrets.GH_PAT }}@github.com/${{ github.repository }}.git" \
+               release_stage; then
+            if [ -d release_stage/ipcidr ]; then
+              cp -rn release_stage/ipcidr/. ipcidr/ 2>/dev/null || true
+            fi
+          else
+            echo "Release branch does not exist yet, starting fresh."
+          fi
 
       - name: Fetch and process China IP lists
         run: |
-          curl -s -o bgp-ipv4.list "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"
-          curl -s -o bgp-ipv6.list "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
-          curl -s "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest" > apnic.txt
-          
-          cat apnic.txt | grep ipv4 | grep CN | awk -F\| '{ printf("%s/%d\n", $4, 32-log($5)/log(2)) }' > apnic-ipv4.list
-          cat apnic.txt | grep "|CN|ipv6|" | cut -d"|" -f"4,5" | tr "|" "/" > apnic-ipv6.list
-          rm apnic.txt
+          set -u
+          fetch_with_fallback() {
+            local out="$1"
+            shift
+            for url in "$@"; do
+              if curl -fsSL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 "$url" -o "$out"; then
+                return 0
+              fi
+              echo "Warning: failed to fetch $url" >&2
+            done
+            echo "Error: all sources failed for $out" >&2
+            return 1
+          }
 
-          sed -i "s/[[:space:]]//g" *.list
-          
-          python3 -c '
-          import ipaddress, sys
-          def merge_cidrs(input_files, output_file):
+          bgp_v4_ok=1
+          bgp_v6_ok=1
+          apnic_ok=1
+
+          fetch_with_fallback bgp-ipv4.list \
+            "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt" \
+            "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt" || bgp_v4_ok=0
+
+          fetch_with_fallback bgp-ipv6.list \
+            "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt" \
+            "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china6.txt" || bgp_v6_ok=0
+
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 \
+            "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest" -o apnic.txt || apnic_ok=0
+
+          if [ "$apnic_ok" -eq 1 ]; then
+            grep ipv4 apnic.txt | grep CN | awk -F\| '{ printf("%s/%d\n", $4, 32-log($5)/log(2)) }' > apnic-ipv4.list
+            grep "|CN|ipv6|" apnic.txt | cut -d"|" -f"4,5" | tr "|" "/" > apnic-ipv6.list
+          fi
+          rm -f apnic.txt
+
+          for f in *.list; do
+            [ -e "$f" ] && sed -i "s/[[:space:]]//g" "$f"
+          done
+
+          python3 - <<'PY'
+          import ipaddress
+          from pathlib import Path
+
+          def load_nets(path):
               nets = []
-              for fname in input_files:
-                  with open(fname) as f:
-                      for line in f:
-                          line = line.strip()
-                          if line:
-                              try:
-                                  nets.append(ipaddress.ip_network(line, strict=False))
-                              except ValueError:
-                                  pass
-              collapsed = sorted(ipaddress.collapse_addresses(nets))
-              with open(output_file, "w") as f:
-                  f.write("\n".join(str(n) for n in collapsed) + "\n")
+              p = Path(path)
+              if not p.exists():
+                  return None
+              for line in p.read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      nets.append(ipaddress.ip_network(line, strict=False))
+                  except ValueError:
+                      pass
+              return nets
 
-          merge_cidrs(["apnic-ipv4.list", "bgp-ipv4.list"], "ipcidr/china-ipv4.cidr")
-          merge_cidrs(["apnic-ipv6.list", "bgp-ipv6.list"], "ipcidr/china-ipv6.cidr")
-          '
-          rm *.list
+          def merge_and_write(inputs, out_path, label):
+              parts = []
+              for src in inputs:
+                  nets = load_nets(src)
+                  if nets is not None:
+                      parts.extend(nets)
+              if not parts:
+                  print(f"Keep existing {out_path} (no fresh data for {label})")
+                  return False
+              collapsed = sorted(ipaddress.collapse_addresses(parts))
+              Path(out_path).write_text("\n".join(str(n) for n in collapsed) + "\n", encoding="utf-8")
+              return True
+
+          v4_ok = merge_and_write(["apnic-ipv4.list", "bgp-ipv4.list"], "ipcidr/china-ipv4.cidr", "china-ipv4")
+          v6_ok = merge_and_write(["apnic-ipv6.list", "bgp-ipv6.list"], "ipcidr/china-ipv6.cidr", "china-ipv6")
+
+          failed_msgs = []
+          if not v4_ok:
+              failed_msgs.append("china-ipv4")
+          if not v6_ok:
+              failed_msgs.append("china-ipv6")
+          if failed_msgs:
+              with open(".state/fetch_failed", "a", encoding="utf-8") as f:
+                  f.write("1\n")
+              with open(".state/failed_sources.log", "a", encoding="utf-8") as f:
+                  for m in failed_msgs:
+                      f.write(f"china:{m}\n")
+          PY
+          rm -f *.list
 
       - name: Fetch and process AWS IP lists
         run: |
-          curl -s https://ip-ranges.amazonaws.com/ip-ranges.json > ip-ranges.json
-          python3 -c '
+          if curl -fsSL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 \
+               https://ip-ranges.amazonaws.com/ip-ranges.json -o ip-ranges.json; then
+            python3 - <<'PY'
           import json, ipaddress
-          with open("ip-ranges.json") as f:
+          with open("ip-ranges.json", encoding="utf-8") as f:
               data = json.load(f)
 
           amzn_china_v4, amzn_non_china_v4 = [], []
@@ -78,22 +150,28 @@ jobs:
                   amzn_non_china_v6.append(net)
 
           def write_cidr(nets, path):
-              with open(path, "w") as f:
+              with open(path, "w", encoding="utf-8") as f:
                   f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(nets))) + "\n")
 
           write_cidr(amzn_china_v4, "ipcidr/amazon-china-ipv4.cidr")
           write_cidr(amzn_non_china_v4, "ipcidr/amazon-non-china-ipv4.cidr")
           write_cidr(amzn_china_v6, "ipcidr/amazon-china-ipv6.cidr")
           write_cidr(amzn_non_china_v6, "ipcidr/amazon-non-china-ipv6.cidr")
-          '
-          rm ip-ranges.json
+          PY
+            rm -f ip-ranges.json
+          else
+            echo "Warning: AWS ip-ranges fetch failed; keeping existing files in ipcidr/" >&2
+            echo "1" >> .state/fetch_failed
+            echo "aws:ip-ranges" >> .state/failed_sources.log
+          fi
 
       - name: Fetch and process Google IP lists (goog.json)
         run: |
-          curl -s https://www.gstatic.com/ipranges/goog.json > goog.json
-          python3 -c '
+          if curl -fsSL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 \
+               https://www.gstatic.com/ipranges/goog.json -o goog.json; then
+            python3 - <<'PY'
           import json, ipaddress
-          with open("goog.json") as f:
+          with open("goog.json", encoding="utf-8") as f:
               data = json.load(f)
 
           v4, v6 = [], []
@@ -103,19 +181,25 @@ jobs:
               if "ipv6Prefix" in p:
                   v6.append(ipaddress.ip_network(p["ipv6Prefix"], strict=False))
 
-          with open("ipcidr/google-ipv4.cidr", "w") as f:
+          with open("ipcidr/google-ipv4.cidr", "w", encoding="utf-8") as f:
               f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v4))) + "\n")
-          with open("ipcidr/google-ipv6.cidr", "w") as f:
+          with open("ipcidr/google-ipv6.cidr", "w", encoding="utf-8") as f:
               f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v6))) + "\n")
-          '
-          rm goog.json
+          PY
+            rm -f goog.json
+          else
+            echo "Warning: Google goog.json fetch failed; keeping existing files in ipcidr/" >&2
+            echo "1" >> .state/fetch_failed
+            echo "google:goog" >> .state/failed_sources.log
+          fi
 
       - name: Fetch and process Google Cloud IP lists (cloud.json)
         run: |
-          curl -s https://www.gstatic.com/ipranges/cloud.json > cloud.json
-          python3 -c '
+          if curl -fsSL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 \
+               https://www.gstatic.com/ipranges/cloud.json -o cloud.json; then
+            python3 - <<'PY'
           import json, ipaddress
-          with open("cloud.json") as f:
+          with open("cloud.json", encoding="utf-8") as f:
               data = json.load(f)
 
           v4, v6 = [], []
@@ -125,35 +209,71 @@ jobs:
               if "ipv6Prefix" in p:
                   v6.append(ipaddress.ip_network(p["ipv6Prefix"], strict=False))
 
-          with open("ipcidr/google-cloud-ipv4.cidr", "w") as f:
+          with open("ipcidr/google-cloud-ipv4.cidr", "w", encoding="utf-8") as f:
               f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v4))) + "\n")
-          with open("ipcidr/google-cloud-ipv6.cidr", "w") as f:
+          with open("ipcidr/google-cloud-ipv6.cidr", "w", encoding="utf-8") as f:
               f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v6))) + "\n")
-          '
-          rm cloud.json
+          PY
+            rm -f cloud.json
+          else
+            echo "Warning: Google Cloud cloud.json fetch failed; keeping existing files in ipcidr/" >&2
+            echo "1" >> .state/fetch_failed
+            echo "google-cloud:cloud" >> .state/failed_sources.log
+          fi
 
       - name: Fetch and process Social/Messaging IP lists (Telegram, Facebook, Twitter)
         run: |
-          python3 -c '
-          import urllib.request, ipaddress
+          python3 - <<'PY'
+          import ipaddress
+          import sys
+          import time
+          import urllib.request
+          from pathlib import Path
 
-          targets = {
-              "telegram": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/telegram.txt",
-              "facebook": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/facebook.txt",
-              "twitter": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/twitter.txt"
+          sources = {
+              "telegram": [
+                  "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/telegram.txt",
+                  "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/telegram.txt",
+              ],
+              "facebook": [
+                  "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/facebook.txt",
+                  "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/facebook.txt",
+              ],
+              "twitter": [
+                  "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/twitter.txt",
+                  "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/twitter.txt",
+              ],
           }
 
-          for name, url in targets.items():
+          def fetch_text(urls, retries=3):
+              last_err = None
+              for url in urls:
+                  for attempt in range(retries):
+                      try:
+                          req = urllib.request.Request(
+                              url,
+                              headers={"User-Agent": "GitHubActions-IPUpdater/1.0"},
+                          )
+                          with urllib.request.urlopen(req, timeout=25) as resp:
+                              return resp.read().decode("utf-8")
+                      except Exception as e:
+                          last_err = e
+                          if attempt < retries - 1:
+                              time.sleep(2 ** attempt)
+                  print(f"Fallback from {url} due to: {last_err}", file=sys.stderr)
+              raise RuntimeError(f"All URLs failed: {last_err}")
+
+          failed_names = []
+          for name, urls in sources.items():
               try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "GitHubActions-IPUpdater/1.0"})
-                  with urllib.request.urlopen(req) as resp:
-                      lines = resp.read().decode("utf-8").splitlines()
+                  text = fetch_text(urls)
               except Exception as e:
-                  print(f"Error fetching {name} from {url}: {e}")
+                  print(f"Warning: {name} fetch failed ({e}); keeping existing CIDR files", file=sys.stderr)
+                  failed_names.append(name)
                   continue
 
               v4_nets, v6_nets = [], []
-              for line in lines:
+              for line in text.splitlines():
                   line = line.strip()
                   if line and not line.startswith("#"):
                       try:
@@ -165,22 +285,28 @@ jobs:
                       except ValueError:
                           pass
 
-              # 写入 IPv4
-              with open(f"ipcidr/{name}-ipv4.cidr", "w") as f:
-                  f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v4_nets))) + "\n")
+              Path(f"ipcidr/{name}-ipv4.cidr").write_text(
+                  "\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v4_nets))) + "\n",
+                  encoding="utf-8",
+              )
+              Path(f"ipcidr/{name}-ipv6.cidr").write_text(
+                  "\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v6_nets))) + "\n",
+                  encoding="utf-8",
+              )
 
-              # 写入 IPv6
-              with open(f"ipcidr/{name}-ipv6.cidr", "w") as f:
-                  f.write("\n".join(str(n) for n in sorted(ipaddress.collapse_addresses(v6_nets))) + "\n")
-          '
-          
+          if failed_names:
+              with open(".state/fetch_failed", "a", encoding="utf-8") as f:
+                  f.write("1\n")
+              with open(".state/failed_sources.log", "a", encoding="utf-8") as f:
+                  for n in failed_names:
+                      f.write(f"social:{n}\n")
+          PY
+
       - name: Fetch and process Tailscale IP lists
         run: |
-          curl -fsSL --retry 3 --connect-timeout 15 \
-            https://controlplane.tailscale.com/derpmap/default \
-            -o tailscale-derp.json
-
-          python3 - <<'PY'
+          if curl -fsSL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15 --max-time 60 \
+               https://controlplane.tailscale.com/derpmap/default -o tailscale-derp.json; then
+            python3 - <<'PY'
           import json
           import socket
           import ipaddress
@@ -192,124 +318,69 @@ jobs:
           def write_cidr(nets, filename):
               if not nets:
                   raise RuntimeError(f"Empty IP list: {filename}")
-
-              collapsed = sorted(
-                  ipaddress.collapse_addresses(nets)
-              )
-
-              path = output / filename
-              path.write_text(
-                  "\n".join(map(str, collapsed)) + "\n"
-              )
-
+              collapsed = sorted(ipaddress.collapse_addresses(nets))
+              (output / filename).write_text("\n".join(map(str, collapsed)) + "\n", encoding="utf-8")
               print(f"{filename}: {len(collapsed)} CIDRs")
 
           def add_ip(address):
               if not address or address == "none":
                   return
-
               try:
-                  net = ipaddress.ip_network(
-                      address, strict=False
-                  )
-
+                  net = ipaddress.ip_network(address, strict=False)
                   if net.version == 4:
                       v4.add(net)
                   else:
                       v6.add(net)
-
               except ValueError:
                   print(f"Invalid IP: {address}")
 
-          with open("tailscale-derp.json") as f:
+          with open("tailscale-derp.json", encoding="utf-8") as f:
               data = json.load(f)
 
           v4, v6 = set(), set()
           hostnames = set()
 
-          # Extract DERP node IPs and hostnames
           for region in data["Regions"].values():
               for node in region.get("Nodes", []):
                   add_ip(node.get("IPv4"))
                   add_ip(node.get("IPv6"))
-
                   hostname = node.get("HostName")
                   if hostname:
                       hostnames.add(hostname)
 
-          # Resolve DERP node hostnames
           for hostname in sorted(hostnames):
               try:
-                  results = socket.getaddrinfo(
-                      hostname,
-                      None,
-                      socket.AF_UNSPEC,
-                      socket.SOCK_STREAM
-                  )
-
-                  for result in results:
+                  for result in socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM):
                       add_ip(result[4][0])
-
               except socket.gaierror as e:
                   print(f"DNS error: {hostname}: {e}")
 
-          # Official control plane ranges
-          control_v4 = [
-              ipaddress.ip_network("192.200.0.0/24"),
-          ]
+          control_v4 = [ipaddress.ip_network("192.200.0.0/24")]
+          control_v6 = [ipaddress.ip_network("2606:b740:49::/48")]
+          log_v4 = [ipaddress.ip_network("199.165.136.0/24")]
+          log_v6 = [ipaddress.ip_network("2606:b740:1::/48")]
 
-          control_v6 = [
-              ipaddress.ip_network("2606:b740:49::/48"),
-          ]
-
-          # Official log server ranges
-          log_v4 = [
-              ipaddress.ip_network("199.165.136.0/24"),
-          ]
-
-          log_v6 = [
-              ipaddress.ip_network("2606:b740:1::/48"),
-          ]
-
-          # DERP and STUN servers
           write_cidr(v4, "tailscale-derp-ipv4.cidr")
           write_cidr(v6, "tailscale-derp-ipv6.cidr")
-
-          # Control plane servers
           write_cidr(control_v4, "tailscale-control-ipv4.cidr")
           write_cidr(control_v6, "tailscale-control-ipv6.cidr")
-
-          # Log servers
           write_cidr(log_v4, "tailscale-log-ipv4.cidr")
           write_cidr(log_v6, "tailscale-log-ipv6.cidr")
-
-          # All Tailscale server IPs
-          write_cidr(
-              list(v4) + control_v4 + log_v4,
-              "tailscale-ipv4.cidr"
-          )
-
-          write_cidr(
-              list(v6) + control_v6 + log_v6,
-              "tailscale-ipv6.cidr"
-          )
-
+          write_cidr(list(v4) + control_v4 + log_v4, "tailscale-ipv4.cidr")
+          write_cidr(list(v6) + control_v6 + log_v6, "tailscale-ipv6.cidr")
           PY
+            rm -f tailscale-derp.json
+          else
+            echo "Warning: Tailscale derpmap fetch failed; keeping existing files in ipcidr/" >&2
+            echo "1" >> .state/fetch_failed
+            echo "tailscale:derpmap" >> .state/failed_sources.log
+          fi
 
-          rm tailscale-derp.json
-          
-      # 1. 先把现有的 release 分支克隆到 release_stage，防止清空 qx、sing-box、xray 等其他目录
-      - name: Prepare release directory
+      - name: Sync ipcidr files into release_stage
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          
-          git clone --branch release --single-branch https://x-access-token:${{ secrets.GH_PAT }}@github.com/${{ github.repository }}.git release_stage || echo "Release branch does not exist yet, starting fresh."
-          
           mkdir -p release_stage/ipcidr
-          cp -r ipcidr/* release_stage/ipcidr/
+          cp -f ipcidr/* release_stage/ipcidr/
 
-      # 2. 增量更新推送（仅更新 ipcidr 目录，其余目录完好保留）
       - name: Deploy to release branch
         uses: peaceiris/actions-gh-pages@v3
         with:
@@ -320,3 +391,10 @@ jobs:
           force_orphan: false
           disable_nojekyll: true
 
+      - name: Fail job if any IP list failed to fetch
+        run: |
+          if [ -s .state/failed_sources.log ]; then
+            echo "Some IP lists failed to fetch (existing release_stage files were preserved):" >&2
+            cat .state/failed_sources.log >&2
+            exit 1
+          fi
