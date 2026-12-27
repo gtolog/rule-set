@@ -1,11 +1,17 @@
 import os
 import re
 import json
+import time
 import yaml
 import base64
+import random
+import hashlib
 import argparse
 import ipaddress
+from urllib.parse import urlparse, parse_qs
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import pandas as pd
 
 # ----------------------------------------------------
@@ -40,29 +46,231 @@ DOMAIN_RE = re.compile(
 )
 KEYWORD_RE = re.compile(r"^[a-zA-Z0-9_-]{3,32}$")
 
+RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+
 # ----------------------------------------------------
-# 2. 基础工具与加载函数
+# 2. 网络会话、GitHub URL 转换与缓存加载
 # ----------------------------------------------------
+def build_http_session(pool_size: int = 8) -> requests.Session:
+    """构建带连接池与基础重试的 requests.Session"""
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=1.0,
+        status_forcelist=list(RETRY_STATUS_CODES),
+        allowed_methods=["GET", "HEAD"],
+        raise_on_status=False,
+    )
+    session = requests.Session()
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+HTTP_SESSION = build_http_session()
+
+
+def get_github_headers(for_api: bool = False) -> dict:
+    headers = {
+        'User-Agent': 'rule-converter/1.1 (+https://github.com)',
+    }
+    if for_api:
+        headers['Accept'] = 'application/vnd.github+json'
+        headers['X-GitHub-Api-Version'] = '2022-11-28'
+
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    return headers
+
+
+def parse_github_file_url(url: str) -> tuple[str, str, str, str | None] | None:
+    """
+    解析 GitHub 文件链接，返回 (owner, repo, path, ref)。
+    支持：
+      - https://github.com/{owner}/{repo}/blob/{ref}/{path}
+      - https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}
+      - https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={ref}
+    """
+    parsed = urlparse(url.strip())
+    host = parsed.netloc.lower()
+    parts = [p for p in parsed.path.split('/') if p]
+
+    if host == 'github.com' and len(parts) >= 5 and parts[2] == 'blob':
+        owner, repo, _, ref = parts[:4]
+        file_path = '/'.join(parts[4:])
+        return owner, repo, file_path, ref
+
+    if host == 'raw.githubusercontent.com' and len(parts) >= 4:
+        owner, repo, ref = parts[:3]
+        file_path = '/'.join(parts[3:])
+        return owner, repo, file_path, ref
+
+    if host == 'api.github.com' and len(parts) >= 5 and parts[0] == 'repos' and parts[3] == 'contents':
+        owner, repo = parts[1], parts[2]
+        file_path = '/'.join(parts[4:])
+        ref = parse_qs(parsed.query).get('ref', [None])[0]
+        return owner, repo, file_path, ref
+
+    return None
+
+
 def normalize_github_url(url: str) -> str:
     """将 github.com/.../blob/... 转换为 raw.githubusercontent.com 直链"""
-    m = re.match(r"^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$", url.strip())
-    if m:
-        owner, repo, rest = m.groups()
-        return f"https://raw.githubusercontent.com/{owner}/{repo}/{rest}"
+    parsed = parse_github_file_url(url)
+    if parsed and urlparse(url.strip()).netloc.lower() == 'github.com':
+        owner, repo, file_path, ref = parsed
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{file_path}"
     return url
 
 
-def load_content(path_or_url: str):
-    """加载远程 URL 或本地文件内容"""
-    if path_or_url.startswith(('http://', 'https://')):
-        target_url = normalize_github_url(path_or_url)
+def build_raw_url_from_api(url: str) -> str | None:
+    """将 api.github.com contents 文件链接转换为 raw.githubusercontent.com 直链"""
+    parsed = parse_github_file_url(url)
+    if not parsed:
+        return None
+    owner, repo, file_path, ref = parsed
+    ref_segment = ref or 'main'
+    return f"https://raw.githubusercontent.com/{owner}/{repo}/{ref_segment}/{file_path}"
+
+
+def _cache_file_path(source: str, cache_dir: str | None) -> str | None:
+    if not cache_dir:
+        return None
+    digest = hashlib.sha256(source.strip().encode('utf-8')).hexdigest()
+    return os.path.join(cache_dir, f"{digest}.txt")
+
+
+def _read_cache(source: str, cache_dir: str | None) -> str | None:
+    path = _cache_file_path(source, cache_dir)
+    if path and os.path.isfile(path):
         try:
-            res = requests.get(target_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=20)
-            res.raise_for_status()
-            return res.text
-        except Exception as e:
-            print(f"[Error] Failed to fetch URL {target_url}: {e}")
+            with open(path, 'r', encoding='utf-8') as f:
+                return f.read()
+        except Exception:
             return None
+    return None
+
+
+def _write_cache(source: str, cache_dir: str | None, content: str) -> None:
+    path = _cache_file_path(source, cache_dir)
+    if not path:
+        return
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        pass
+
+
+def _request_with_backoff(url: str, headers: dict, timeout: int = 25, max_attempts: int = 4) -> requests.Response:
+    """带指数退避与抖动的 GET 请求"""
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            res = HTTP_SESSION.get(url, headers=headers, timeout=timeout)
+            if res.status_code in RETRY_STATUS_CODES and attempt < max_attempts - 1:
+                retry_after = res.headers.get('Retry-After')
+                if retry_after and retry_after.isdigit():
+                    sleep_s = min(float(retry_after), 30.0)
+                else:
+                    sleep_s = min((2 ** attempt) * 1.5 + random.uniform(0.2, 0.9), 20.0)
+                print(f"[Retry] {url} returned {res.status_code}, sleeping {sleep_s:.1f}s (attempt {attempt + 1}/{max_attempts})")
+                time.sleep(sleep_s)
+                continue
+            res.raise_for_status()
+            return res
+        except Exception as e:
+            last_exc = e
+            if attempt < max_attempts - 1:
+                sleep_s = min((2 ** attempt) * 1.5 + random.uniform(0.2, 0.9), 20.0)
+                print(f"[Retry] {url} error ({e}), sleeping {sleep_s:.1f}s (attempt {attempt + 1}/{max_attempts})")
+                time.sleep(sleep_s)
+            else:
+                raise last_exc
+    raise last_exc  # pragma: no cover
+
+
+def _fetch_github_api_content(api_url: str) -> str:
+    """拉取 api.github.com 文件内容，支持 Base64 content 与 download_url 回退"""
+    res = _request_with_backoff(api_url, headers=get_github_headers(for_api=True))
+    data = res.json()
+
+    if isinstance(data, list):
+        raise ValueError(f"GitHub API URL points to a directory, not a file: {api_url}")
+
+    if data.get('type') != 'file':
+        raise ValueError(f"Unsupported GitHub API entry type '{data.get('type')}' for {api_url}")
+
+    encoded = data.get('content')
+    encoding = data.get('encoding')
+    if encoded and encoding == 'base64':
+        compact = "".join(encoded.splitlines())
+        try:
+            return base64.b64decode(compact, validate=False).decode('utf-8')
+        except Exception:
+            pass
+
+    download_url = data.get('download_url')
+    if download_url:
+        raw_res = _request_with_backoff(download_url, headers=get_github_headers(for_api=False))
+        return raw_res.text
+
+    raise ValueError(f"GitHub API response missing usable content/download_url: {api_url}")
+
+
+def load_content(path_or_url: str, cache_dir: str | None = None):
+    """加载远程 URL（支持 raw.githubusercontent.com / api.github.com / blob）或本地文件内容"""
+    if path_or_url.startswith(('http://', 'https://')):
+        raw_source = path_or_url.strip()
+        host = urlparse(raw_source).netloc.lower()
+        errors = []
+
+        # 1. api.github.com 链接：优先走 GitHub API，失败则回退 raw.githubusercontent.com
+        if host == 'api.github.com':
+            try:
+                content = _fetch_github_api_content(raw_source)
+                _write_cache(raw_source, cache_dir, content)
+                return content
+            except Exception as e:
+                errors.append(f"API error: {e}")
+                fallback_raw = build_raw_url_from_api(raw_source)
+                if fallback_raw:
+                    try:
+                        content = _request_with_backoff(
+                            fallback_raw, headers=get_github_headers(for_api=False)
+                        ).text
+                        _write_cache(raw_source, cache_dir, content)
+                        return content
+                    except Exception as e2:
+                        errors.append(f"RAW fallback error: {e2}")
+
+        # 2. raw.githubusercontent.com 或 github.com/.../blob/...
+        else:
+            target_url = normalize_github_url(raw_source)
+            try:
+                content = _request_with_backoff(
+                    target_url, headers=get_github_headers(for_api=False)
+                ).text
+                _write_cache(raw_source, cache_dir, content)
+                return content
+            except Exception as e:
+                errors.append(f"RAW error: {e}")
+
+        # 3. 缓存回退，避免瞬时 503 导致规则丢失
+        cached = _read_cache(raw_source, cache_dir)
+        if cached is not None:
+            print(f"[Cache Fallback] Using cached content for {raw_source} after errors: {'; '.join(errors)}")
+            return cached
+
+        print(f"[Error] Failed to fetch URL {raw_source}: {'; '.join(errors)}")
+        return None
+
     elif os.path.isfile(path_or_url):
         try:
             with open(path_or_url, 'r', encoding='utf-8') as f:
@@ -479,8 +687,8 @@ def resolve_base_name(source: str, output_name: str | None) -> str:
     return default_name
 
 
-def load_and_parse(source: str) -> pd.DataFrame:
-    content = load_content(source)
+def load_and_parse(source: str, cache_dir: str | None = None) -> pd.DataFrame:
+    content = load_content(source, cache_dir=cache_dir)
     if not content:
         return pd.DataFrame(columns=['pattern', 'address'])
     df = parse_to_dataframe(content)
@@ -534,6 +742,11 @@ if __name__ == "__main__":
         default=None,
         help='Custom output base filename without extension (e.g., gfwlist)'
     )
+    parser.add_argument(
+        '--cache-dir',
+        default=os.environ.get('RULE_CACHE_DIR'),
+        help='Optional directory to cache fetched remote sources for fallback'
+    )
 
     args = parser.parse_args()
 
@@ -549,7 +762,7 @@ if __name__ == "__main__":
         sources = [args.input]
 
     if len(sources) > 1 and args.name:
-        dfs = [load_and_parse(src) for src in sources]
+        dfs = [load_and_parse(src, cache_dir=args.cache_dir) for src in sources]
         non_empty_dfs = [d for d in dfs if not d.empty]
         merged_df = (
             pd.concat(non_empty_dfs, ignore_index=True).drop_duplicates().reset_index(drop=True)
@@ -560,6 +773,6 @@ if __name__ == "__main__":
         export_by_target(merged_df, args.output_dir, args.target, base_name)
     else:
         for src in sources:
-            df = load_and_parse(src)
+            df = load_and_parse(src, cache_dir=args.cache_dir)
             base_name = resolve_base_name(src, args.name)
             export_by_target(df, args.output_dir, args.target, base_name)
