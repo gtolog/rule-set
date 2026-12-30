@@ -142,35 +142,33 @@ jobs:
         
         $(go env GOPATH)/bin/geoip -c geoip-config.json
 
-    - name: Download and Repackage Xray ARM64-v8a into xray/
+
+    - name: Download and package Xray-core
       run: |
-        mkdir -p xray_extracted
-        
-        echo "Fetching latest Xray-core release URL for arm64-v8a..."
-        DOWNLOAD_URL=$(curl -s https://api.github.com/repos/XTLS/Xray-core/releases/latest \
-            | grep "browser_download_url" \
-            | grep -E 'Xray-linux-arm64-v8a\.zip"' \
-            | cut -d '"' -f 4 \
-            | head -n 1)
-            
-        if [ -z "$DOWNLOAD_URL" ]; then
-            echo "Error: Failed to get Xray download URL."
-            exit 1
-        fi
-        
-        echo "Downloading from: $DOWNLOAD_URL"
-        wget -O xray.zip "$DOWNLOAD_URL"
-        
-        echo "Extracting zip..."
+        set -euo pipefail
+    
+        mkdir -p xray xray_extracted
+    
+        DOWNLOAD_URL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip"
+    
+        echo "Downloading latest Xray-core..."
+    
+        curl -fL \
+          --retry 5 \
+          --retry-delay 5 \
+          --retry-all-errors \
+          --connect-timeout 15 \
+          --max-time 300 \
+          -o xray.zip \
+          "$DOWNLOAD_URL"
+    
         unzip -q xray.zip -d xray_extracted
-        
-        echo "Repackaging to .tar.gz inside xray/ directory..."
-        # 直接输出到 ./xray/Xray-linux-arm64-v8a.tar.gz
+    
         tar -czf xray/Xray-linux-arm64-v8a.tar.gz -C xray_extracted .
-        
-        # 清理临时文件（保留转换出来的 geosite.dat、geoip.dat 和刚打好的 tar.gz）
+    
         rm -rf xray.zip xray_extracted
-        echo "Xray binary successfully placed in xray/ !"
+    
+        echo "Xray binary successfully placed in xray/!"
 
     - name: Prepare Release Artifacts
       run: |
