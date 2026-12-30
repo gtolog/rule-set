@@ -1,0 +1,10 @@
+# iOS OTA Update
+HOST, gdmf.apple.com
+HOST, gdmf-ados.apple.com
+HOST, mesu.apple.com
+HOST, updates.cdn-apple.com
+HOST, updates-http.cdn-apple.com
+HOST, appldnld.apple.com
+HOST, gg.apple.com
+HOST, xp.apple.com
+HOST, gsra.apple.com

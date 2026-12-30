@@ -1,0 +1,19 @@
+{
+  "rules": [
+    {
+      "domain": [
+        "adeventtracker.spotify.com",
+        "ads-fa.spotify.com",
+        "ads.spotify.com",
+        "adstats.spotify.com",
+        "aet.spotify.com",
+        "analytics.spotify.com",
+        "log.spotify.com",
+        "redirect.spotify.net",
+        "sponsored-recommendations.spotify.com",
+        "tracking.spotify.com"
+      ]
+    }
+  ],
+  "version": 2
+}

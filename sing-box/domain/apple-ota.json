@@ -1,0 +1,18 @@
+{
+  "rules": [
+    {
+      "domain": [
+        "appldnld.apple.com",
+        "gdmf-ados.apple.com",
+        "gdmf.apple.com",
+        "gg.apple.com",
+        "gsra.apple.com",
+        "mesu.apple.com",
+        "updates-http.cdn-apple.com",
+        "updates.cdn-apple.com",
+        "xp.apple.com"
+      ]
+    }
+  ],
+  "version": 2
+}
