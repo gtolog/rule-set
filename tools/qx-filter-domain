@@ -1,2 +1,4 @@
 https://raw.githubusercontent.com/gtolog/rule-set/main/qx/filter/domain/gto-proxy.list
 https://raw.githubusercontent.com/gtolog/rule-set/main/qx/filter/domain/gto-local.list
+https://raw.githubusercontent.com/gtolog/rule-set/main/qx/filter/domain/spotify-ads.list
+https://raw.githubusercontent.com/gtolog/rule-set/main/qx/filter/domain/apple-ota.list
