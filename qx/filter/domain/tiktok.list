@@ -4,6 +4,10 @@ HOST,roovza-launches.appsflyersdk.com
 HOST,roovza.inapps.appsflyersdk.com
 HOST,roovza.launches.appsflyersdk.com
 HOST,roovza.skadsdk.appsflyersdk.com
+HOST-SUFFIX,ads-api.tiktok.com
+HOST-SUFFIX,ads-sg.tiktok.com
+HOST-SUFFIX,ads.tiktok.com
+HOST-SUFFIX,analytics-sg.tiktok.com
 HOST-SUFFIX,analytics.tiktok.com
 HOST-SUFFIX,bytedapm.com
 HOST-SUFFIX,muscdn.com
